@@ -17,11 +17,13 @@ import {
   Sparkles,
 } from "lucide-react";
 import { apiFetch } from "@/lib/client";
+import { recordClientDebug } from "@/lib/debug/client";
 import { cn, formatDuration, runKindLabel } from "@/lib/utils";
 import type { ActiveRun } from "@/lib/runs/serialize";
 import { usePreferences } from "@/components/preferences-provider";
 import { useSfx } from "@/components/sfx";
 import { OrbCatcher } from "@/components/minigame/orb-catcher";
+import { StopAiButton } from "@/components/stop-ai-button";
 import { Alert } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button, buttonVariants } from "@/components/ui/button";
@@ -99,6 +101,9 @@ export function RunExperience({
   const stateRef = useRef({ answer, confidence, hintUsed, givenUp, elapsed });
   const initializedRef = useRef<string | null>(null);
   const submitRef = useRef(false);
+  const eventSourceRef = useRef<EventSource | null>(null);
+  const submitAbortRef = useRef<AbortController | null>(null);
+  const submitStoppedRef = useRef(false);
 
   useEffect(() => {
     currentRef.current = current;
@@ -127,21 +132,76 @@ export function RunExperience({
     }
   }, [runId]);
 
+  function stopPreparation() {
+    eventSourceRef.current?.close();
+    eventSourceRef.current = null;
+    setGameActive(false);
+    setEvents((currentEvents) => [
+      ...currentEvents,
+      { stage: "error", message: "Stopped by you.", percent: 100 },
+    ]);
+    setGenerationError(
+      "Stopped. No more AI requests are being sent. Retry generation when you are ready.",
+    );
+  }
+
+  async function retryGeneration() {
+    try {
+      await apiFetch("/api/ai/resume", { method: "POST" });
+    } catch {
+      // The retry request itself will surface any real error.
+    }
+    setGenerationError(null);
+    setEvents([]);
+    setRetryToken((value) => value + 1);
+  }
+
   useEffect(() => {
     if (initial.items.length > 0) return;
     if (status !== "generating" && status !== "ready") return;
     let closed = false;
-    const source = new EventSource(`/api/runs/${runId}/stream`);
+    const streamUrl = `/api/runs/${runId}/stream`;
+    const source = new EventSource(streamUrl);
+    eventSourceRef.current = source;
+    recordClientDebug({
+      kind: "sse",
+      label: "SSE open",
+      url: streamUrl,
+      ok: true,
+      response: { event: "open" },
+    });
     const onProgress = (event: MessageEvent) => {
       try {
         const parsed = JSON.parse(event.data) as ProgressEvent;
+        recordClientDebug({
+          kind: "sse",
+          label: "SSE progress",
+          url: streamUrl,
+          ok: true,
+          response: parsed,
+        });
         setEvents((currentEvents) => [...currentEvents.slice(-5), parsed]);
       } catch {
+        recordClientDebug({
+          kind: "sse",
+          label: "SSE progress (unreadable)",
+          url: streamUrl,
+          ok: false,
+          responseText: event.data,
+          error: "Received an unreadable generation update.",
+        });
         setGenerationError("Received an unreadable generation update.");
       }
     };
     const onDone = () => {
       source.close();
+      recordClientDebug({
+        kind: "sse",
+        label: "SSE done",
+        url: streamUrl,
+        ok: true,
+        response: { event: "done" },
+      });
       if (closed) return;
       setEvents((currentEvents) => [
         ...currentEvents,
@@ -156,11 +216,34 @@ export function RunExperience({
       if (messageEvent.data) {
         try {
           const parsed = JSON.parse(messageEvent.data) as { message?: string };
+          recordClientDebug({
+            kind: "sse",
+            label: "SSE error",
+            url: streamUrl,
+            ok: false,
+            response: parsed,
+            error: parsed.message ?? "Generation failed.",
+          });
           setGenerationError(parsed.message ?? "Generation failed.");
         } catch {
+          recordClientDebug({
+            kind: "sse",
+            label: "SSE error (unreadable)",
+            url: streamUrl,
+            ok: false,
+            responseText: messageEvent.data,
+            error: "Generation failed.",
+          });
           setGenerationError("Generation failed.");
         }
       } else if (source.readyState === EventSource.CLOSED) {
+        recordClientDebug({
+          kind: "sse",
+          label: "SSE closed",
+          url: streamUrl,
+          ok: false,
+          error: "The generation stream closed before the run was ready.",
+        });
         setGenerationError("The generation stream closed before the run was ready.");
       }
       if (source.readyState === EventSource.CLOSED) {
@@ -173,6 +256,7 @@ export function RunExperience({
     return () => {
       closed = true;
       source.close();
+      if (eventSourceRef.current === source) eventSourceRef.current = null;
     };
   }, [initial.items.length, loadRun, retryToken, runId, status]);
 
@@ -276,9 +360,21 @@ export function RunExperience({
     }
   }
 
+  function stopSubmitting() {
+    submitStoppedRef.current = true;
+    submitAbortRef.current?.abort();
+    submitRef.current = false;
+    setSubmitting(false);
+    setActionError("Stopped. Graded items are kept; retry grading from the results screen.");
+    router.push(`/runs/${runId}/results`);
+  }
+
   async function submit() {
     if (submitRef.current) return;
     submitRef.current = true;
+    submitStoppedRef.current = false;
+    const controller = new AbortController();
+    submitAbortRef.current = controller;
     setSubmitting(true);
     setSubmittingMessage(calibrationWave ? "Scoring this wave…" : "Grading and writing your coach note…");
     setActionError(null);
@@ -288,6 +384,7 @@ export function RunExperience({
         `/api/runs/${runId}/submit`,
         {
           method: "POST",
+          signal: controller.signal,
           body: JSON.stringify({ miniGamePoints: gamePoints }),
         },
       );
@@ -298,9 +395,14 @@ export function RunExperience({
         router.push(`/runs/${runId}/results`);
       }
     } catch (error) {
+      const stopped = submitStoppedRef.current || controller.signal.aborted;
       submitRef.current = false;
       setSubmitting(false);
-      setActionError(error instanceof Error ? error.message : "Submit failed. Your answers are saved.");
+      if (!stopped) {
+        setActionError(error instanceof Error ? error.message : "Submit failed. Your answers are saved.");
+      }
+    } finally {
+      if (submitAbortRef.current === controller) submitAbortRef.current = null;
     }
   }
 
@@ -320,19 +422,17 @@ export function RunExperience({
             Leave · autosave safe
           </Link>
         </div>
+        {!generationError ? (
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            <StopAiButton runId={runId} label="Stop generation" onStopped={stopPreparation} />
+            <span className="text-[11px] text-muted">Stops every pending AI request.</span>
+          </div>
+        ) : null}
         {generationError ? (
           <Alert tone="danger" className="space-y-2">
             <div>{generationError}</div>
             <div className="flex flex-wrap gap-2">
-              <Button
-                size="sm"
-                variant="secondary"
-                onClick={() => {
-                  setGenerationError(null);
-                  setEvents([]);
-                  setRetryToken((value) => value + 1);
-                }}
-              >
+              <Button size="sm" variant="secondary" onClick={() => void retryGeneration()}>
                 <RotateCcw className="h-3.5 w-3.5" /> Retry generation
               </Button>
               <Link href="/settings" className={buttonVariants({ size: "sm", variant: "ghost" })}>
@@ -629,7 +729,10 @@ export function RunExperience({
       {submitting ? (
         <Card className="border-dashed">
           <CardContent className="space-y-3 pt-5">
-            <p className="text-sm font-medium">{submittingMessage}</p>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-sm font-medium">{submittingMessage}</p>
+              <StopAiButton runId={runId} label="Stop grading" onStopped={stopSubmitting} />
+            </div>
             <p className="text-xs text-muted">
               Deterministic items are scored locally. Conceptual and coding answers go to the grader
               slot; if grading fails, every answer is preserved for a retry.

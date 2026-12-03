@@ -10,8 +10,16 @@ export class AiError extends Error {
   }
 }
 
+export class AiHaltedError extends AiError {
+  constructor(message = "AI requests were stopped.") {
+    super(message, 499, "halted");
+    this.name = "AiHaltedError";
+  }
+}
+
 export function isRetryable(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
+  if (error instanceof AiHaltedError) return false;
   const status = (error as AiError).status;
   if (status && (status === 408 || status === 409 || status === 429 || status >= 500)) return true;
   return /timeout|network|fetch failed|econnreset|etimedout|rate limit/i.test(error.message);

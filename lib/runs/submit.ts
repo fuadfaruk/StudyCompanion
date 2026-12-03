@@ -20,6 +20,8 @@ import { gradeResponses } from "@/lib/ai/tasks/grader";
 import { writeCoachNote, type CoachNote } from "@/lib/ai/tasks/coach";
 import { resolveResourceSuggestions } from "@/lib/ai/tasks/resources";
 import { assertBudget, estimateCostCents } from "@/lib/ai/cost";
+import { assertAiActive, isAiHalted } from "@/lib/ai/control";
+import { AiHaltedError } from "@/lib/ai/retry";
 import { gradeDeterministic, isAnswered } from "@/lib/grade/deterministic";
 import {
   abilityUpdate,
@@ -33,6 +35,7 @@ import { levelFromXp, levelProgress } from "@/lib/gamification/levels";
 import { localDateKey, updateStreak } from "@/lib/gamification/streak";
 import { evaluateBadges, BADGES } from "@/lib/gamification/badges";
 import { bossStatus } from "@/lib/gamification/boss";
+import { debugLog } from "@/lib/debug/server";
 import { createRun } from "./create";
 
 export type SubmitOptions = { miniGamePoints?: number };
@@ -111,6 +114,20 @@ export async function submitRun(runId: string, options: SubmitOptions = {}): Pro
     .all();
   if (rows.length === 0) throw new Error("This run has no items.");
 
+  debugLog({
+    scope: "run",
+    event: "submit.start",
+    message: `Submitting ${run.kind} run ${run.id}`,
+    data: {
+      runId: run.id,
+      topicId: run.topic_id,
+      kind: run.kind,
+      status: run.status,
+      itemCount: rows.length,
+      miniGamePoints: options.miniGamePoints ?? 0,
+    },
+  });
+
   const now = Date.now();
   const topic = db.select().from(topics).where(eq(topics.id, run.topic_id)).get();
   const claim = db
@@ -124,9 +141,19 @@ export async function submitRun(runId: string, options: SubmitOptions = {}): Pro
     throw new Error("This run is already being graded. Wait for it to finish before retrying.");
   }
 
+  debugLog({
+    scope: "run",
+    event: "submit.claimed",
+    message: `Run ${run.id} claimed for grading`,
+    data: { runId: run.id, kind: run.kind },
+  });
+
   try {
     const aiRows: typeof rows = [];
     for (const row of rows) {
+      // A stopped grading pass may have finished some batches already. Keep those
+      // grades so a retry only pays for the remaining items.
+      if (row.runItem.grade !== null) continue;
       const auto = gradeDeterministic(row.item, row.runItem.answer_json ?? null, row.runItem.given_up);
       if (auto.auto) {
         db.update(runItems)
@@ -156,9 +183,35 @@ export async function submitRun(runId: string, options: SubmitOptions = {}): Pro
       }
     }
 
+    debugLog({
+      scope: "run",
+      event: "submit.grading_plan",
+      message: `${rows.length - aiRows.length} deterministic, ${aiRows.length} AI-graded item(s)`,
+      data: {
+        runId: run.id,
+        total: rows.length,
+        deterministic: rows.length - aiRows.length,
+        ai: aiRows.length,
+      },
+    });
+
     for (let offset = 0; offset < aiRows.length; offset += 3) {
+      assertAiActive();
       const batch = aiRows.slice(offset, offset + 3);
       assertBudget(estimateCostCents(2500, batch.length * 500), "AI grading");
+      debugLog({
+        scope: "run",
+        event: "submit.grading_batch",
+        message: `Grading batch ${Math.floor(offset / 3) + 1} (${batch.length} items)`,
+        data: {
+          runId: run.id,
+          items: batch.map((row) => ({
+            runItemId: row.runItem.id,
+            kind: row.item.kind,
+            difficulty: row.item.difficulty,
+          })),
+        },
+      });
       const grades = await gradeResponses({
         topicTitle: topic?.title ?? "this topic",
         items: batch.map((row) => {
@@ -203,6 +256,21 @@ export async function submitRun(runId: string, options: SubmitOptions = {}): Pro
     if (finalRows.some((row) => row.runItem.grade === null)) {
       throw new Error("One or more items were not graded.");
     }
+    debugLog({
+      scope: "run",
+      event: "submit.graded",
+      message: `All ${finalRows.length} item(s) graded`,
+      data: {
+        runId: run.id,
+        grades: finalRows.map((row) => ({
+          runItemId: row.runItem.id,
+          concept: row.concept.name,
+          kind: row.item.kind,
+          difficulty: row.item.difficulty,
+          grade: row.runItem.grade,
+        })),
+      },
+    });
 
     const score = finalRows.reduce((sum, row) => sum + (row.runItem.grade ?? 0), 0);
     const maxScore = finalRows.length * 3;
@@ -408,13 +476,40 @@ export async function submitRun(runId: string, options: SubmitOptions = {}): Pro
 
     let nextRunId: string | null = null;
     if (run.kind === "calibration_1") {
+      debugLog({
+        scope: "run",
+        event: "calibration.wave2.create",
+        message: "Wave 1 complete; creating calibration wave 2",
+        data: { runId: run.id, topicId: run.topic_id },
+      });
       const wave2 = createRun({
         topicId: run.topic_id,
         kind: "calibration_2",
         sourceRunId: run.id,
       });
       nextRunId = wave2.id;
+      debugLog({
+        scope: "run",
+        event: "calibration.wave2.created",
+        message: `Calibration wave 2 created: ${wave2.id}`,
+        data: { runId: run.id, nextRunId: wave2.id },
+      });
     }
+
+    debugLog({
+      scope: "run",
+      event: "submit.complete",
+      message: `Run ${run.id} complete`,
+      data: {
+        runId: run.id,
+        kind: run.kind,
+        score,
+        maxScore,
+        correctCount,
+        xpAwarded,
+        nextRunId,
+      },
+    });
 
     const refreshed = db.select().from(runs).where(eq(runs.id, run.id)).get()!;
     const summary = buildSummary(refreshed, {
@@ -428,11 +523,22 @@ export async function submitRun(runId: string, options: SubmitOptions = {}): Pro
     });
     return summary;
   } catch (error) {
+    const halted = error instanceof AiHaltedError || isAiHalted();
     const message = error instanceof Error ? error.message : "Grading failed.";
+    debugLog({
+      level: "error",
+      scope: "run",
+      event: "submit.error",
+      message: `Run ${run.id} grading failed`,
+      error,
+      data: { runId: run.id, kind: run.kind, halted },
+    });
     db.update(runs)
       .set({
         status: "failed",
-        error: `Grading failed: ${message}. Your answers are saved; retry grading from the results screen.`,
+        error: halted
+          ? "Stopped. Graded items were kept; retry grading to finish the rest."
+          : `Grading failed: ${message}. Your answers are saved; retry grading from the results screen.`,
       })
       .where(eq(runs.id, runId))
       .run();
@@ -522,6 +628,7 @@ async function storeResources(input: {
   finalRows: Array<{ runItem: RunItemRow; item: typeof items.$inferSelect; concept: typeof concepts.$inferSelect }>;
   now: number;
 }): Promise<void> {
+  if (isAiHalted()) return;
   const db = getDb();
   const weak = input.finalRows
     .filter((row) => (row.runItem.grade ?? 0) < 2)

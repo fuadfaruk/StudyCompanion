@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import { apiFetch } from "@/lib/client";
 import { usePreferences } from "@/components/preferences-provider";
+import { StopAiButton } from "@/components/stop-ai-button";
 import { Alert } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -325,6 +326,9 @@ export function SettingsClient({ initial }: { initial: Initial }) {
                         )}
                         Test
                       </Button>
+                      {busy === `test-${provider.id}` ? (
+                        <StopAiButton label="Stop" />
+                      ) : null}
                       <Button
                         variant="ghost"
                         size="icon"

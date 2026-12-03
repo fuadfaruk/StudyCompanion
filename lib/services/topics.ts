@@ -1,5 +1,6 @@
 import { and, asc, desc, eq, ne } from "drizzle-orm";
 import { randomId } from "@/lib/crypto";
+import { assertAiActive } from "@/lib/ai/control";
 import { generateConceptGraph } from "@/lib/ai/tasks/planner";
 import { getDb } from "@/lib/db/client";
 import {
@@ -49,6 +50,7 @@ export async function createTopicWithGraph(input: {
     notes: input.notes,
     goalType: input.goalType,
   });
+  assertAiActive();
 
   const db = getDb();
   const now = Date.now();

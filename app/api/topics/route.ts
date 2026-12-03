@@ -1,4 +1,5 @@
 import { createTopicWithGraph, listTopicSummaries } from "@/lib/services/topics";
+import { resumeAiRequests } from "@/lib/ai/control";
 import { HttpError, jsonError, readJson, requireString } from "@/lib/api";
 
 export const maxDuration = 300;
@@ -13,6 +14,7 @@ export async function GET() {
 
 export async function POST(request: Request) {
   try {
+    resumeAiRequests("Concept graph requested.");
     const body = await readJson<{
       title?: unknown;
       focusPrompt?: unknown;

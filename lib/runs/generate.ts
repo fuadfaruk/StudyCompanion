@@ -15,11 +15,14 @@ import {
   type RunRow,
 } from "@/lib/db/schema";
 import { assertBudget, estimateGenerationCost } from "@/lib/ai/cost";
+import { assertAiActive, isAiHalted } from "@/lib/ai/control";
+import { AiHaltedError } from "@/lib/ai/retry";
 import { generateItemBatch } from "@/lib/ai/tasks/generator";
 import { verifyItem } from "@/lib/ai/tasks/verifier";
 import { questionItemSchema, type QuestionItem } from "@/lib/ai/schemas";
 import { fingerprintStem, isNearDuplicate } from "@/lib/items/fingerprint";
 import type { GeneratorConcept } from "@/lib/ai/tasks/prompts";
+import { debugLog } from "@/lib/debug/server";
 
 export type GenerationProgress = {
   stage: "plan" | "generate" | "verify" | "repair" | "bank" | "save" | "done" | "error";
@@ -119,6 +122,19 @@ async function verifyCandidate(input: {
       conceptName: input.conceptName,
       topicTitle: input.topicTitle,
     });
+    debugLog({
+      level: verification.verdict === "reject" ? "warn" : "info",
+      scope: "run",
+      event: "verify.result",
+      message: `${verification.verdict}: ${input.conceptName}`,
+      data: {
+        concept: input.conceptName,
+        kind: input.item.kind,
+        difficulty: input.item.difficulty,
+        verdict: verification.verdict,
+        notes: verification.notes,
+      },
+    });
     input.progress?.({
       stage: "verify",
       message: `Verifier: ${verification.verdict} — ${input.conceptName}`,
@@ -143,6 +159,23 @@ async function verifyCandidate(input: {
     if (isDuplicate(accepted, input.fingerprintSet, input.stems)) return null;
     return { item: accepted, verdict: verification.verdict, notes: verification.notes };
   } catch (error) {
+    if (error instanceof AiHaltedError || isAiHalted()) {
+      throw error instanceof AiHaltedError
+        ? error
+        : new AiHaltedError("AI requests were stopped.");
+    }
+    debugLog({
+      level: "warn",
+      scope: "run",
+      event: "verify.error",
+      message: `Verification failed for ${input.conceptName}`,
+      error,
+      data: {
+        concept: input.conceptName,
+        kind: input.item.kind,
+        difficulty: input.item.difficulty,
+      },
+    });
     input.progress?.({
       stage: "verify",
       message: `Verification failed for ${input.conceptName}: ${error instanceof Error ? error.message : "unknown error"}`,
@@ -158,8 +191,47 @@ function loadItemById(id: string): ItemRow | null {
 
 export async function prepareRun(runId: string, progress?: ProgressFn): Promise<RunRow> {
   const existingLock = locks().get(runId);
-  if (existingLock) return existingLock;
-  const job = prepareRunUnlocked(runId, progress).finally(() => locks().delete(runId));
+  if (existingLock) {
+    try {
+      debugLog({
+        scope: "run",
+        event: "prepare.joined",
+        message: `Joined an in-flight preparation for ${runId}`,
+        data: { runId },
+      });
+      return await existingLock;
+    } catch (error) {
+      if (!(error instanceof AiHaltedError)) throw error;
+      // A stop cancelled the previous job; an explicit retry may start a fresh one.
+      const replacement = locks().get(runId);
+      if (replacement && replacement !== existingLock) return replacement;
+    }
+  }
+  const job = prepareRunUnlocked(runId, progress)
+    .catch((error) => {
+      if (error instanceof AiHaltedError || isAiHalted()) {
+        getDb()
+          .update(runs)
+          .set({
+            status: "failed",
+            error: "Stopped. No more AI requests were sent; retry generation when ready.",
+          })
+          .where(eq(runs.id, runId))
+          .run();
+      }
+      debugLog({
+        level: "error",
+        scope: "run",
+        event: "prepare.error",
+        message: `Run ${runId} preparation failed`,
+        error,
+        data: { runId },
+      });
+      throw error;
+    })
+    .finally(() => {
+      if (locks().get(runId) === job) locks().delete(runId);
+    });
   locks().set(runId, job);
   return job;
 }
@@ -169,11 +241,29 @@ async function prepareRunUnlocked(runId: string, progress?: ProgressFn): Promise
   const run = db.select().from(runs).where(eq(runs.id, runId)).get();
   if (!run) throw new Error("Run not found.");
   if (["ready", "active", "submitted", "grading", "complete"].includes(run.status)) {
+    debugLog({
+      scope: "run",
+      event: "prepare.skip",
+      message: `Run ${runId} is already ${run.status}`,
+      data: { runId, status: run.status },
+    });
     progress?.({ stage: "done", message: "Run is already prepared.", percent: 100 });
     return run;
   }
   const topicRow = db.select().from(topics).where(eq(topics.id, run.topic_id)).get();
   if (!topicRow) throw new Error("Topic not found.");
+  debugLog({
+    scope: "run",
+    event: "prepare.start",
+    message: `Preparing ${run.kind} run ${run.id}`,
+    data: {
+      runId: run.id,
+      topicId: run.topic_id,
+      topicTitle: topicRow.title,
+      kind: run.kind,
+      status: run.status,
+    },
+  });
 
   if (run.status === "failed") {
     db.update(runs).set({ status: "generating", error: null }).where(eq(runs.id, runId)).run();
@@ -222,9 +312,30 @@ async function prepareRunUnlocked(runId: string, progress?: ProgressFn): Promise
     slotsToGenerate.push({ slotIndex, slot });
   }
 
+  debugLog({
+    scope: "run",
+    event: "prepare.plan",
+    message: `${slots.length} slot(s), ${entries.length} from bank, ${slotsToGenerate.length} to generate`,
+    data: {
+      runId: run.id,
+      kind: run.kind,
+      languages,
+      conceptCount: allConcepts.length,
+      concepts: allConcepts.map((concept) => ({
+        id: concept.id,
+        name: concept.name,
+        difficulty_band: concept.difficulty_band,
+      })),
+      slots,
+      bankPrefilled: entries.length,
+      toGenerate: slotsToGenerate.length,
+    },
+  });
+
   const accepted: AcceptedEntry[] = [];
 
   if (slotsToGenerate.length > 0) {
+    assertAiActive();
     const estimate = estimateGenerationCost(
       `${topicRow.title} ${topicRow.scope_summary} ${topicRow.focus_prompt ?? ""} ${topicRow.notes_md ?? ""}`,
       slotsToGenerate.length * 2,
@@ -244,6 +355,19 @@ async function prepareRunUnlocked(runId: string, progress?: ProgressFn): Promise
 
     let generated: QuestionItem[] = [];
     try {
+      assertAiActive();
+      debugLog({
+        scope: "run",
+        event: "generate.batch.start",
+        message: `Generating ${slotsToGenerate.length} item(s) in one batch`,
+        data: {
+          runId: run.id,
+          slots: slotsToGenerate.map(({ slot }) => slot),
+          conceptCount: conceptsForPrompt.length,
+          fingerprintCount: fingerprintSet.size,
+          languages,
+        },
+      });
       generated = await generateItemBatch({
         topicTitle: topicRow.title,
         scopeSummary: topicRow.scope_summary,
@@ -254,7 +378,36 @@ async function prepareRunUnlocked(runId: string, progress?: ProgressFn): Promise
         fingerprints: [...fingerprintSet],
         languages,
       });
+      debugLog({
+        scope: "run",
+        event: "generate.batch.result",
+        message: `Generator returned ${generated.length} item(s) for ${slotsToGenerate.length} slot(s)`,
+        data: {
+          runId: run.id,
+          requested: slotsToGenerate.length,
+          received: generated.length,
+          items: generated.map((item) => ({
+            concept_id: item.concept_id,
+            kind: item.kind,
+            difficulty: item.difficulty,
+            stem: item.stem,
+          })),
+        },
+      });
     } catch (error) {
+      if (error instanceof AiHaltedError || isAiHalted()) {
+        throw error instanceof AiHaltedError
+          ? error
+          : new AiHaltedError("AI requests were stopped.");
+      }
+      debugLog({
+        level: "error",
+        scope: "run",
+        event: "generate.batch.error",
+        message: "Batch generation failed; falling back to per-item repair",
+        error,
+        data: { runId: run.id, requested: slotsToGenerate.length },
+      });
       progress?.({
         stage: "generate",
         message: `Batch generation failed: ${error instanceof Error ? error.message : "unknown error"}. Trying per-item repair…`,
@@ -271,12 +424,37 @@ async function prepareRunUnlocked(runId: string, progress?: ProgressFn): Promise
 
     const usedSlots = new Set<number>();
     for (const [index, raw] of generated.entries()) {
+      assertAiActive();
       const target = slotsToGenerate[index] ?? slotsToGenerate.find((entry) => !usedSlots.has(entry.slotIndex));
       if (!target || usedSlots.has(target.slotIndex)) continue;
       usedSlots.add(target.slotIndex);
       const normalized = normalizeItemForSlot(raw, target.slot, allConcepts, byId, languages);
-      if (!normalized) continue;
-      if (isDuplicate(normalized, fingerprintSet, stems)) continue;
+      if (!normalized) {
+        debugLog({
+          level: "warn",
+          scope: "run",
+          event: "item.normalized.rejected",
+          message: `Generated item could not be normalized into slot ${target.slot.concept_name}`,
+          data: {
+            runId: run.id,
+            slot: target.slot,
+            concept_id: raw.concept_id,
+            kind: raw.kind,
+            language: raw.language,
+          },
+        });
+        continue;
+      }
+      if (isDuplicate(normalized, fingerprintSet, stems)) {
+        debugLog({
+          level: "warn",
+          scope: "run",
+          event: "item.duplicate.rejected",
+          message: `Generated item duplicated an existing stem`,
+          data: { runId: run.id, concept: target.slot.concept_name, stem: normalized.stem },
+        });
+        continue;
+      }
       const verified = await verifyCandidate({
         item: normalized,
         conceptName: target.slot.concept_name,
@@ -305,7 +483,15 @@ async function prepareRunUnlocked(runId: string, progress?: ProgressFn): Promise
     const stillMissing = slotsToGenerate.filter((entry) => !acceptedSlots.has(entry.slotIndex));
     let repairIndex = 0;
     for (const missing of stillMissing) {
+      assertAiActive();
       repairIndex += 1;
+      debugLog({
+        level: "warn",
+        scope: "run",
+        event: "repair.start",
+        message: `Repairing slot ${repairIndex}/${stillMissing.length} (${missing.slot.concept_name})`,
+        data: { runId: run.id, slot: missing.slot },
+      });
       progress?.({
         stage: "repair",
         message: `Repairing item ${repairIndex}/${stillMissing.length}…`,
@@ -348,7 +534,20 @@ async function prepareRunUnlocked(runId: string, progress?: ProgressFn): Promise
           verifierNotes: verified.notes,
           verdict: verified.verdict === "fix" ? "fix" : "pass",
         });
-      } catch {
+      } catch (error) {
+        if (error instanceof AiHaltedError || isAiHalted()) {
+          throw error instanceof AiHaltedError
+            ? error
+            : new AiHaltedError("AI requests were stopped.");
+        }
+        debugLog({
+          level: "warn",
+          scope: "run",
+          event: "repair.error",
+          message: `Repair failed for ${missing.slot.concept_name}`,
+          error,
+          data: { runId: run.id, slot: missing.slot },
+        });
         continue;
       }
     }
@@ -357,7 +556,19 @@ async function prepareRunUnlocked(runId: string, progress?: ProgressFn): Promise
     const missingAfterRepair = slotsToGenerate.filter(
       (entry) => !acceptedSlotsAfterRepair.has(entry.slotIndex),
     );
+    debugLog({
+      scope: "run",
+      event: "verify.summary",
+      message: `${accepted.length} accepted, ${missingAfterRepair.length} still missing, ${entries.length} banked`,
+      data: {
+        runId: run.id,
+        acceptedSlots: accepted.map((entry) => entry.slotIndex),
+        missingSlots: missingAfterRepair.map((entry) => entry.slot),
+        banked: entries.length,
+      },
+    });
     for (const missing of missingAfterRepair) {
+      assertAiActive();
       progress?.({
         stage: "bank",
         message: `Filling ${missing.slot.concept_name} from the verified bank…`,
@@ -370,7 +581,22 @@ async function prepareRunUnlocked(runId: string, progress?: ProgressFn): Promise
         missing.slot.kind,
         usedItemIds,
       );
-      if (!bank) continue;
+      if (!bank) {
+        debugLog({
+          level: "warn",
+          scope: "run",
+          event: "bank.miss",
+          message: `No verified bank item for slot ${missing.slot.concept_name}`,
+          data: { runId: run.id, slot: missing.slot },
+        });
+        continue;
+      }
+      debugLog({
+        scope: "run",
+        event: "bank.fill",
+        message: `Filled slot ${missing.slot.concept_name} from the verified bank`,
+        data: { runId: run.id, slotIndex: missing.slotIndex, itemId: bank.id },
+      });
       usedItemIds.add(bank.id);
       entries.push({ slotIndex: missing.slotIndex, item: bank });
     }
@@ -380,11 +606,27 @@ async function prepareRunUnlocked(runId: string, progress?: ProgressFn): Promise
   const minimum = minimumItems(run.kind);
   if (totalItems < minimum) {
     const message = `Only ${totalItems} verified item${totalItems === 1 ? "" : "s"} could be produced; ${minimum} are required. No unverified content was shown.`;
+    debugLog({
+      level: "error",
+      scope: "run",
+      event: "minimum.not_met",
+      message,
+      data: {
+        runId: run.id,
+        kind: run.kind,
+        totalItems,
+        minimum,
+        banked: entries.length,
+        accepted: accepted.length,
+        slots: slots.length,
+      },
+    });
     db.update(runs).set({ status: "failed", error: message }).where(eq(runs.id, runId)).run();
     progress?.({ stage: "error", message, percent: 100 });
     throw new Error(message);
   }
 
+  assertAiActive();
   progress?.({ stage: "save", message: "Saving verified items…", percent: 96 });
   const now = Date.now();
   const ordered = [
@@ -483,6 +725,19 @@ async function prepareRunUnlocked(runId: string, progress?: ProgressFn): Promise
       .run();
   });
 
+  debugLog({
+    scope: "run",
+    event: "prepare.ready",
+    message: `Run ${run.id} ready with ${totalItems} item(s)`,
+    data: {
+      runId: run.id,
+      kind: run.kind,
+      totalItems,
+      generated: accepted.length,
+      banked: entries.length,
+      requested: slots.length,
+    },
+  });
   progress?.({ stage: "done", message: "Run ready.", percent: 100, itemCount: totalItems });
   return db.select().from(runs).where(eq(runs.id, run.id)).get()!;
 }

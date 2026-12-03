@@ -1,11 +1,12 @@
 "use client";
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { ArrowLeft, ArrowRight, Loader2, Plus, Sparkles, Trash2 } from "lucide-react";
 import { apiFetch } from "@/lib/client";
 import { usePreferences } from "@/components/preferences-provider";
 import { OrbCatcher } from "@/components/minigame/orb-catcher";
+import { StopAiButton } from "@/components/stop-ai-button";
 import { Alert } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -56,6 +57,8 @@ export function NewTopicClient() {
   const [edges, setEdges] = useState<GraphEdge[]>([]);
   const [saving, setSaving] = useState(false);
   const [newCounter, setNewCounter] = useState(0);
+  const generationAbortRef = useRef<AbortController | null>(null);
+  const stoppedRef = useRef(false);
 
   async function generate() {
     if (!form.title.trim()) {
@@ -66,9 +69,13 @@ export function NewTopicClient() {
     setPhase("generating");
     setGameHidden(false);
     setGamePoints(0);
+    stoppedRef.current = false;
+    const controller = new AbortController();
+    generationAbortRef.current = controller;
     try {
       const payload = await apiFetch<TopicPayload>("/api/topics", {
         method: "POST",
+        signal: controller.signal,
         body: JSON.stringify({
           title: form.title,
           focusPrompt: form.focusPrompt || undefined,
@@ -98,9 +105,19 @@ export function NewTopicClient() {
       );
       setPhase("graph");
     } catch (caught) {
+      if (stoppedRef.current) return;
       setError(caught instanceof Error ? caught.message : "Graph generation failed.");
       setPhase("form");
+    } finally {
+      if (generationAbortRef.current === controller) generationAbortRef.current = null;
     }
+  }
+
+  function stopGeneration() {
+    stoppedRef.current = true;
+    generationAbortRef.current?.abort();
+    setError("Stopped. No more AI requests are being sent.");
+    setPhase("form");
   }
 
   function nodeKey(node: GraphNode): string {
@@ -180,6 +197,10 @@ export function NewTopicClient() {
           <p className="mt-2 text-sm text-muted">
             This usually takes a little while. Catch a few orbs; it will not affect your mastery.
           </p>
+          <div className="mt-3 flex items-center justify-center gap-2">
+            <StopAiButton label="Stop generation" onStopped={stopGeneration} />
+            <span className="text-[11px] text-muted">Stops every pending AI request.</span>
+          </div>
         </div>
         {gameHidden ? (
           <Alert>Generation is still running in the background.</Alert>

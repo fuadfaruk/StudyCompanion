@@ -3,39 +3,76 @@ import { randomId } from "@/lib/crypto";
 import { getDb } from "@/lib/db/client";
 import { runs, topics, type RunKind } from "@/lib/db/schema";
 import { composeRunPlan } from "./compose";
+import { debugLog } from "@/lib/debug/server";
 
 export function createRun(input: {
   topicId: string;
   kind: RunKind;
   sourceRunId?: string;
 }) {
-  const db = getDb();
-  const topic = db.select().from(topics).where(eq(topics.id, input.topicId)).get();
-  if (!topic) throw new Error("Topic not found.");
-  if (!topic.graph_confirmed) throw new Error("Confirm the topic graph before starting a run.");
-  if (topic.status === "archived") throw new Error("Activate this topic before starting a run.");
-  const plan = composeRunPlan({ topic, kind: input.kind, sourceRunId: input.sourceRunId });
-  if (plan.slots.length === 0) throw new Error("Could not build a run plan for this topic.");
-  const now = Date.now();
-  const runId = randomId("run_");
-  db.insert(runs)
-    .values({
-      id: runId,
-      topic_id: topic.id,
-      kind: input.kind,
-      status: "generating",
-      batch_meta_json: {},
-      config_json: {
-        slots: plan.slots,
-        allowed_languages: plan.languages,
-        source_run_id: input.sourceRunId,
+  try {
+    const db = getDb();
+    debugLog({
+      scope: "run",
+      event: "create.start",
+      message: `Creating ${input.kind} run`,
+      data: input,
+    });
+    const topic = db.select().from(topics).where(eq(topics.id, input.topicId)).get();
+    if (!topic) throw new Error("Topic not found.");
+    if (!topic.graph_confirmed) throw new Error("Confirm the topic graph before starting a run.");
+    if (topic.status === "archived") throw new Error("Activate this topic before starting a run.");
+    const plan = composeRunPlan({ topic, kind: input.kind, sourceRunId: input.sourceRunId });
+    if (plan.slots.length === 0) throw new Error("Could not build a run plan for this topic.");
+    debugLog({
+      scope: "run",
+      event: "create.plan",
+      message: `${plan.slots.length} slot(s) planned`,
+      data: {
+        topicId: topic.id,
+        kind: input.kind,
+        languages: plan.languages,
         note: plan.note,
-        boss: input.kind === "boss",
+        slots: plan.slots,
       },
-      created_at: now,
-    })
-    .run();
-  return db.select().from(runs).where(eq(runs.id, runId)).get()!;
+    });
+    const now = Date.now();
+    const runId = randomId("run_");
+    db.insert(runs)
+      .values({
+        id: runId,
+        topic_id: topic.id,
+        kind: input.kind,
+        status: "generating",
+        batch_meta_json: {},
+        config_json: {
+          slots: plan.slots,
+          allowed_languages: plan.languages,
+          source_run_id: input.sourceRunId,
+          note: plan.note,
+          boss: input.kind === "boss",
+        },
+        created_at: now,
+      })
+      .run();
+    debugLog({
+      scope: "run",
+      event: "create.done",
+      message: `Created run ${runId}`,
+      data: { runId, topicId: topic.id, kind: input.kind, slots: plan.slots.length },
+    });
+    return db.select().from(runs).where(eq(runs.id, runId)).get()!;
+  } catch (error) {
+    debugLog({
+      level: "error",
+      scope: "run",
+      event: "create.error",
+      message: `Could not create ${input.kind} run`,
+      error,
+      data: input,
+    });
+    throw error;
+  }
 }
 
 export function createRepairRun(sourceRunId: string) {

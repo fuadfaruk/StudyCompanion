@@ -1,5 +1,7 @@
 "use client";
 
+import { useEffect } from "react";
+import { recordClientDebug } from "@/lib/debug/client";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 
@@ -10,6 +12,16 @@ export default function ErrorBoundary({
   error: Error & { digest?: string };
   reset: () => void;
 }) {
+  useEffect(() => {
+    recordClientDebug({
+      kind: "client",
+      label: "React error boundary",
+      ok: false,
+      error: error.message || "Unknown render error.",
+      response: { digest: error.digest, stack: error.stack },
+    });
+  }, [error]);
+
   return (
     <div className="mx-auto max-w-lg py-16">
       <Card>

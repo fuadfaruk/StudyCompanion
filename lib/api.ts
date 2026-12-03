@@ -1,5 +1,6 @@
 import { BudgetError } from "@/lib/ai/cost";
-import { AiError } from "@/lib/ai/retry";
+import { AiError, AiHaltedError } from "@/lib/ai/retry";
+import { debugLog } from "@/lib/debug/server";
 
 export class HttpError extends Error {
   status: number;
@@ -10,21 +11,41 @@ export class HttpError extends Error {
   }
 }
 
+function safeMessage(message: string): string {
+  return message
+    .replace(/sk-[A-Za-z0-9_-]+/g, "[redacted]")
+    .replace(/gsk_[A-Za-z0-9_-]+/g, "[redacted]")
+    .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, "Bearer [redacted]");
+}
+
+function errorResponse(message: string, status: number, error: unknown): Response {
+  const safe = safeMessage(message);
+  debugLog({
+    level: status >= 500 ? "error" : "warn",
+    scope: "api",
+    event: "error.response",
+    message: safe,
+    error,
+    data: { status },
+  });
+  return Response.json({ error: safe }, { status });
+}
+
 export function jsonError(error: unknown): Response {
   if (error instanceof HttpError) {
-    return Response.json({ error: error.message }, { status: error.status });
+    return errorResponse(error.message, error.status, error);
+  }
+  if (error instanceof AiHaltedError) {
+    return errorResponse(error.message, 409, error);
   }
   if (error instanceof BudgetError) {
-    return Response.json({ error: error.message }, { status: 402 });
+    return errorResponse(error.message, 402, error);
   }
   if (error instanceof AiError) {
-    return Response.json({ error: error.message }, { status: 502 });
+    return errorResponse(error.message, 502, error);
   }
   const message = error instanceof Error ? error.message : "Unexpected server error.";
-  const safe = message
-    .replace(/sk-[A-Za-z0-9_-]+/g, "[redacted]")
-    .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, "Bearer [redacted]");
-  return Response.json({ error: safe }, { status: 500 });
+  return errorResponse(message, 500, error);
 }
 
 export async function readJson<T>(request: Request): Promise<T> {

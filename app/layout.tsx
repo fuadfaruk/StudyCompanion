@@ -4,6 +4,7 @@ import "./globals.css";
 import { ThemeProvider } from "@/components/theme-provider";
 import { PreferencesProvider } from "@/components/preferences-provider";
 import { AppHeader } from "@/components/app-header";
+import { DebugInspector } from "@/components/debug-inspector";
 
 export const metadata: Metadata = {
   title: {
@@ -27,6 +28,7 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
                 Export, import, or reset data
               </Link>
             </footer>
+            <DebugInspector />
           </PreferencesProvider>
         </ThemeProvider>
       </body>

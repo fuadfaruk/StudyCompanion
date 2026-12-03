@@ -2,6 +2,7 @@ import { desc } from "drizzle-orm";
 import { getDb } from "@/lib/db/client";
 import { runs, type RunKind } from "@/lib/db/schema";
 import { createRepairRun, createRun, findResumableRun } from "@/lib/runs/create";
+import { resumeAiRequests } from "@/lib/ai/control";
 import { HttpError, jsonError, readJson, requireString } from "@/lib/api";
 
 export const maxDuration = 300;
@@ -21,6 +22,7 @@ export async function GET() {
 
 export async function POST(request: Request) {
   try {
+    resumeAiRequests("Run requested.");
     const body = await readJson<{
       topicId?: unknown;
       kind?: unknown;

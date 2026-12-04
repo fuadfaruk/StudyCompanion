@@ -28,6 +28,16 @@ export async function PATCH(request: Request, ctx: { params: Promise<{ id: strin
       abandonRun(id);
       return Response.json({ ok: true });
     }
+    if (body.action === "retry-generation") {
+      const db = getDb();
+      const run = db.select().from(runs).where(eq(runs.id, id)).get();
+      if (!run) throw new HttpError("Run not found.", 404);
+      if (run.status !== "failed") {
+        return Response.json({ ok: true, status: run.status });
+      }
+      db.update(runs).set({ status: "generating", error: null }).where(eq(runs.id, id)).run();
+      return Response.json({ ok: true, status: "generating" });
+    }
     throw new HttpError("Unknown action.", 400);
   } catch (error) {
     return jsonError(error);

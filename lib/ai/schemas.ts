@@ -16,10 +16,17 @@ export const languageSchema = z.enum(["js", "ts", "python"]);
 export const rubricCriterionSchema = z
   .object({
     criterion: z.string().min(1),
-    description: z.string().min(1),
+    // Models frequently collapse the rubric label and its explanation into
+    // `criterion`. Treat a missing description as the criterion text instead of
+    // rejecting the whole batch.
+    description: z.string().min(1).optional(),
     weight: z.number().min(0).max(10).optional(),
   })
-  .strict();
+  .strict()
+  .transform((value) => ({
+    ...value,
+    description: value.description ?? value.criterion,
+  }));
 
 export const optionSchema = z
   .object({

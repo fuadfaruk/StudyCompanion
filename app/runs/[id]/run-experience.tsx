@@ -148,12 +148,19 @@ export function RunExperience({
   async function retryGeneration() {
     try {
       await apiFetch("/api/ai/resume", { method: "POST" });
-    } catch {
-      // The retry request itself will surface any real error.
+      await apiFetch(`/api/runs/${runId}`, {
+        method: "PATCH",
+        body: JSON.stringify({ action: "retry-generation" }),
+      });
+      setStatus("generating");
+      setGenerationError(null);
+      setEvents([]);
+      setRetryToken((value) => value + 1);
+    } catch (error) {
+      setGenerationError(
+        error instanceof Error ? error.message : "Could not restart generation.",
+      );
     }
-    setGenerationError(null);
-    setEvents([]);
-    setRetryToken((value) => value + 1);
   }
 
   useEffect(() => {
@@ -212,6 +219,13 @@ export function RunExperience({
       });
     };
     const onError = (event: Event) => {
+      if (closed) return;
+      // EventSource silently reconnects on error. That reconnect re-entered the
+      // generation endpoint and launched new paid AI calls with no Stop button
+      // on screen, so close the stream and require an explicit retry instead.
+      closed = true;
+      source.close();
+      if (eventSourceRef.current === source) eventSourceRef.current = null;
       const messageEvent = event as MessageEvent;
       if (messageEvent.data) {
         try {
@@ -236,7 +250,7 @@ export function RunExperience({
           });
           setGenerationError("Generation failed.");
         }
-      } else if (source.readyState === EventSource.CLOSED) {
+      } else {
         recordClientDebug({
           kind: "sse",
           label: "SSE closed",
@@ -245,9 +259,6 @@ export function RunExperience({
           error: "The generation stream closed before the run was ready.",
         });
         setGenerationError("The generation stream closed before the run was ready.");
-      }
-      if (source.readyState === EventSource.CLOSED) {
-        source.close();
       }
     };
     source.addEventListener("progress", onProgress);
@@ -435,6 +446,11 @@ export function RunExperience({
               <Button size="sm" variant="secondary" onClick={() => void retryGeneration()}>
                 <RotateCcw className="h-3.5 w-3.5" /> Retry generation
               </Button>
+              <StopAiButton
+                runId={runId}
+                label="Stop AI requests"
+                onStopped={() => setGenerationError("AI requests stopped.")}
+              />
               <Link href="/settings" className={buttonVariants({ size: "sm", variant: "ghost" })}>
                 Check provider settings
               </Link>

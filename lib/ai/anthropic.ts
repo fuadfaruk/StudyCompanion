@@ -4,8 +4,8 @@ import type {
   CompletionRequest,
   CompletionResult,
 } from "./provider";
-import { AiError } from "./retry";
-import { beginAiRequest, normalizeRequestError } from "./control";
+import { AiError, retryAfterMs, retryHintFromMessage } from "./retry";
+import { beginAiRequest, noteRateLimit, normalizeRequestError } from "./control";
 import { debugLog } from "@/lib/debug/server";
 
 function endpoint(baseUrl: string): string {
@@ -17,7 +17,7 @@ type AnthropicResponse = {
   model?: string;
   content?: Array<{ type?: string; text?: string }>;
   usage?: { input_tokens?: number; output_tokens?: number };
-  error?: { message?: string };
+  error?: { message?: string; type?: string; code?: string };
 };
 
 export class AnthropicProvider implements AiProvider {
@@ -120,13 +120,21 @@ export class AnthropicProvider implements AiProvider {
       });
       if (!response.ok) {
         let message = `Provider returned HTTP ${response.status}`;
+        let code: string | undefined;
         try {
           const parsed = JSON.parse(text) as AnthropicResponse;
           if (parsed.error?.message) message = parsed.error.message;
+          code = parsed.error?.type ?? parsed.error?.code;
         } catch {
           message = `Provider returned HTTP ${response.status}`;
         }
-        throw new AiError(message, response.status);
+        const error = new AiError(message, response.status, code);
+        if (response.status === 429) {
+          error.retryAfterMs = retryAfterMs(response) ?? retryHintFromMessage(message);
+          noteRateLimit(error.retryAfterMs ?? 5_000);
+          error.message = `Provider rate limit reached (429). ${message}`;
+        }
+        throw error;
       }
       let parsed: AnthropicResponse;
       try {
@@ -208,10 +216,16 @@ export class AnthropicProvider implements AiProvider {
           data: { status: response.status },
           responseText: text,
         });
-        throw new AiError(
+        const error = new AiError(
           `Provider stream failed (${response.status}): ${text.slice(0, 180)}`,
           response.status,
         );
+        if (response.status === 429) {
+          error.retryAfterMs = retryAfterMs(response) ?? retryHintFromMessage(text);
+          noteRateLimit(error.retryAfterMs ?? 5_000);
+          error.message = `Provider rate limit reached (429). ${text.slice(0, 180)}`;
+        }
+        throw error;
       }
       const reader = response.body.getReader();
       const decoder = new TextDecoder();

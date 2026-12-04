@@ -1,7 +1,7 @@
 import { debugLog } from "@/lib/debug/server";
 import { AiError, AiHaltedError } from "./retry";
 
-const DEFAULT_REQUEST_GAP_MS = 2_500;
+const DEFAULT_REQUEST_GAP_MS = 6_000;
 const DEFAULT_TIMEOUT_MS = 180_000;
 
 type AiControlState = {
@@ -11,6 +11,8 @@ type AiControlState = {
   controllers: Set<AbortController>;
   gate: Promise<void>;
   lastStartedAt: number;
+  lastFinishedAt: number;
+  rateLimitedUntil: number;
 };
 
 const globalForControl = globalThis as typeof globalThis & {
@@ -26,6 +28,8 @@ function state(): AiControlState {
       controllers: new Set(),
       gate: Promise.resolve(),
       lastStartedAt: 0,
+      lastFinishedAt: 0,
+      rateLimitedUntil: 0,
     };
   }
   return globalForControl.__studyCompanionAiControl;
@@ -47,6 +51,18 @@ export function isAiHalted(): boolean {
 
 export function aiHaltReason(): string | null {
   return state().reason;
+}
+
+/**
+ * Records a provider rate-limit response so every queued request waits at least
+ * that long before starting. Prevents a 429 from turning into a retry storm.
+ */
+export function noteRateLimit(delayMs = 5_000): void {
+  const current = state();
+  const until = Date.now() + Math.max(1_000, Math.min(delayMs, 60_000));
+  if (until > current.rateLimitedUntil) {
+    current.rateLimitedUntil = until;
+  }
 }
 
 export function assertAiActive(): void {
@@ -148,7 +164,14 @@ async function awaitRequestSlot(signal: AbortSignal): Promise<void> {
     await previous;
     assertAiActive();
     if (signal.aborted) throw abortReason(signal);
-    const waitMs = current.lastStartedAt + aiRequestGapMs() - Date.now();
+    // Measure the gap from whichever happened most recently: the last request
+    // start or its completion. Long-running completions no longer consume the
+    // entire gap, which is what caused back-to-back calls to trip TPM limits.
+    const lastActivityAt = Math.max(current.lastStartedAt, current.lastFinishedAt);
+    const waitMs = Math.max(
+      lastActivityAt + aiRequestGapMs() - Date.now(),
+      current.rateLimitedUntil - Date.now(),
+    );
     if (waitMs > 0) {
       debugLog({
         scope: "ai",
@@ -189,6 +212,7 @@ export async function beginAiRequest(
   const cleanup = () => {
     clearTimeout(timeout);
     unregister();
+    state().lastFinishedAt = Date.now();
   };
   try {
     await awaitRequestSlot(controller.signal);

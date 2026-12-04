@@ -38,6 +38,14 @@ export function jsonError(error: unknown): Response {
   if (error instanceof AiHaltedError) {
     return errorResponse(error.message, 409, error);
   }
+  if (error instanceof AiError && error.status === 429) {
+    return errorResponse(
+      error.message ||
+        "The AI provider is rate limiting requests. Wait a moment, then retry.",
+      429,
+      error,
+    );
+  }
   if (error instanceof BudgetError) {
     return errorResponse(error.message, 402, error);
   }

@@ -65,6 +65,17 @@ describe("Zod schemas", () => {
     ).toBe(false);
   });
 
+  it("fills a missing rubric description from the criterion", () => {
+    const parsed = questionItemSchema.safeParse({
+      ...mcq,
+      rubric: [{ criterion: "correctness", weight: 1 }],
+    });
+    expect(parsed.success).toBe(true);
+    if (parsed.success) {
+      expect(parsed.data.rubric[0].description).toBe("correctness");
+    }
+  });
+
   it("requires three rubric criteria for coding", () => {
     const coding = {
       ...mcq,

@@ -1,3 +1,6 @@
+import { eq } from "drizzle-orm";
+import { getDb } from "@/lib/db/client";
+import { runs } from "@/lib/db/schema";
 import { prepareRun, type GenerationProgress } from "@/lib/runs/generate";
 import { debugLog } from "@/lib/debug/server";
 
@@ -35,6 +38,33 @@ export async function GET(_request: Request, ctx: { params: Promise<{ id: string
           message: `Generation stream opened for ${id}`,
           data: { runId: id },
         });
+        const run = getDb().select().from(runs).where(eq(runs.id, id)).get();
+        if (!run) {
+          send("error", { message: "Run not found." });
+          return;
+        }
+        if (run.status === "failed") {
+          // Never restart generation from a passive stream reconnect: that turned a
+          // single failure into an endless loop of paid AI calls. Retrying is an
+          // explicit user action (POST /prepare or PATCH action=retry-generation).
+          debugLog({
+            level: "warn",
+            scope: "stream",
+            event: "refused",
+            message: `Stream refused to restart failed run ${id}`,
+            data: { runId: id, status: run.status, error: run.error },
+          });
+          send("error", {
+            message:
+              run.error ??
+              "Generation stopped. Use Retry generation to start a new attempt.",
+          });
+          return;
+        }
+        if (run.status === "complete" || run.status === "abandoned") {
+          send("done", { ok: true });
+          return;
+        }
         send("progress", { stage: "plan", message: "Preparing your run…", percent: 2 });
         await prepareRun(id, onProgress);
         debugLog({

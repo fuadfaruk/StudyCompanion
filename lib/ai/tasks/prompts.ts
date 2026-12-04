@@ -12,6 +12,10 @@ Allowed kinds and payloads:
 - conceptual: payload {}, answer_key {"key_points":["..."]}, rubric with 1-4 criteria
 - coding: payload {"starter":"code","constraints":["..."]}, answer_key {"reference":"working reference solution"}, language one of js|ts|python, rubric with 3-4 criteria (correctness, edge cases, complexity, clarity)
 
+Rubric criteria are objects with exactly this shape:
+{"criterion":"short label","description":"what a correct answer must demonstrate","weight":1}
+Always include description, even when it repeats the label. Use [] for kinds that do not need a rubric.
+
 Every item needs: concept_id (one of the supplied ids), kind, difficulty (1-5), est_seconds, stem, payload, answer_key,
 rationale (why the key is correct), explanation (learner-facing), rubric, misconceptions (short tags), language (null unless coding).
 Make each item unambiguous and self-contained. Never mention the concept name or graph position in the stem.

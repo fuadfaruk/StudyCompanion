@@ -16,7 +16,7 @@ import {
 } from "@/lib/db/schema";
 import { assertBudget, estimateGenerationCost } from "@/lib/ai/cost";
 import { assertAiActive, isAiHalted } from "@/lib/ai/control";
-import { AiHaltedError } from "@/lib/ai/retry";
+import { AiHaltedError, isRateLimitError } from "@/lib/ai/retry";
 import { generateItemBatch } from "@/lib/ai/tasks/generator";
 import { verifyItem } from "@/lib/ai/tasks/verifier";
 import { questionItemSchema, type QuestionItem } from "@/lib/ai/schemas";
@@ -164,6 +164,7 @@ async function verifyCandidate(input: {
         ? error
         : new AiHaltedError("AI requests were stopped.");
     }
+    if (isRateLimitError(error)) throw error;
     debugLog({
       level: "warn",
       scope: "run",
@@ -209,16 +210,19 @@ export async function prepareRun(runId: string, progress?: ProgressFn): Promise<
   }
   const job = prepareRunUnlocked(runId, progress)
     .catch((error) => {
-      if (error instanceof AiHaltedError || isAiHalted()) {
-        getDb()
-          .update(runs)
-          .set({
-            status: "failed",
-            error: "Stopped. No more AI requests were sent; retry generation when ready.",
-          })
-          .where(eq(runs.id, runId))
-          .run();
-      }
+      const halted = error instanceof AiHaltedError || isAiHalted();
+      const message = halted
+        ? "Stopped. No more AI requests were sent; retry generation when ready."
+        : isRateLimitError(error)
+          ? `${error instanceof Error ? error.message : "Provider rate limit reached."} The run stopped early; retry generation after a short wait.`
+          : `Generation failed: ${error instanceof Error ? error.message : "unknown error"}. Retry generation when ready.`;
+      // Persist the failure so a page reload or SSE reconnect cannot silently
+      // restart generation without an explicit retry.
+      getDb()
+        .update(runs)
+        .set({ status: "failed", error: message })
+        .where(eq(runs.id, runId))
+        .run();
       debugLog({
         level: "error",
         scope: "run",
@@ -400,6 +404,8 @@ async function prepareRunUnlocked(runId: string, progress?: ProgressFn): Promise
           ? error
           : new AiHaltedError("AI requests were stopped.");
       }
+      // A rate limit should pause the whole run, not fan out into per-item calls.
+      if (isRateLimitError(error)) throw error;
       debugLog({
         level: "error",
         scope: "run",

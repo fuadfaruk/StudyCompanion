@@ -508,10 +508,12 @@ function ItemReview({ item }: { item: ResultItemView }) {
             <ul className="space-y-1 text-xs text-muted">
               {item.rubric.map((criterion, index) => {
                 const record = criterion as Record<string, unknown>;
+                const label = String(record.criterion ?? "Criterion");
+                const description = String(record.description ?? "");
                 return (
                   <li key={index}>
-                    <span className="text-foreground">{String(record.criterion ?? "Criterion")}:</span>{" "}
-                    {String(record.description ?? "")}
+                    <span className="text-foreground">{label}</span>
+                    {description && description !== label ? `: ${description}` : ""}
                   </li>
                 );
               })}
